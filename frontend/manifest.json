@@ -1,0 +1,25 @@
+{
+  "name": "Hum2Studio — Voice-Directed Music Studio",
+  "short_name": "Hum2Studio",
+  "description": "Hum a melody or beatbox a rhythm, arrange across song sections, get AI instrument suggestions, and export WAV/MIDI/JSON.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090b10",
+  "theme_color": "#090b10",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
