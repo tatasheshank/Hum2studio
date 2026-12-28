@@ -1800,38 +1800,124 @@
       });
     }
 
+    // Beatbox: one-shot classification of each hit, placed on a 16-step (8th note) grid
+    function beatHits(data, sr) {
+      const hop = Math.round(sr * 0.005), win = hop * 2;
+      const env = [], bright = [];
+      for (let i = 0; i + win <= data.length; i += hop) {
+        let e = 0, h = 0;
+        for (let j = i; j < i + win; j++) {
+          const d = data[j] - (j ? data[j - 1] : 0);
+          e += data[j] * data[j];
+          h += d * d;
+        }
+        env.push(Math.sqrt(e / win));
+        bright.push(Math.sqrt(h / win));
+      }
+      if (!env.length) return [];
+      const high = v => [...v].sort((a, b) => a - b)[Math.floor(v.length * 0.98)];
+      const floor = Math.max(0.006, high(env) * 0.15), brightFloor = Math.max(0.004, high(bright) * 0.15);
+      // At the very start there is nothing to rise from, so compare with the typical level
+      const middle = v => [...v].sort((a, b) => a - b)[v.length >> 1];
+      // A hit is a sudden rise in loudness, overall or in the high frequencies (hats after a kick)
+      const rose = (v, i, min) => v[i] > min &&
+        (i < 2 ? v[i] > 3 * middle(v) : v[i] > 2.2 * Math.max(1e-6, Math.min(...v.slice(Math.max(0, i - 8), i + 1))));
+      const hits = [];
+      let last = -100;
+      for (let i = 0; i < env.length; i++) {
+        if (i - last >= 18 && (rose(env, i, floor) || rose(bright, i, brightFloor))) {
+          hits.push(i * hop);
+          last = i;
+        }
+      }
+      return hits;
+    }
+
+    function bandShares(data, start, sr) {
+      const N = 2048, re = new Float64Array(N), im = new Float64Array(N);
+      for (let i = 0; i < N; i++) re[i] = (data[start + i] || 0) * (i < N - 256 ? 1 : (N - i) / 256);
+      for (let i = 1, j = 0; i < N; i++) {
+        let bit = N >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { const t = re[i]; re[i] = re[j]; re[j] = t; }
+      }
+      for (let len = 2; len <= N; len <<= 1) {
+        const step = -2 * Math.PI / len;
+        for (let i = 0; i < N; i += len) {
+          for (let k = 0; k < len / 2; k++) {
+            const wr = Math.cos(step * k), wi = Math.sin(step * k), a = i + k, b = a + len / 2;
+            const tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr;
+            re[b] = re[a] - tr; im[b] = im[a] - ti;
+            re[a] += tr; im[a] += ti;
+          }
+        }
+      }
+      let total = 0, low = 0, top = 0;
+      for (let k = 1; k < N / 2; k++) {
+        const f = k * sr / N, power = re[k] * re[k] + im[k] * im[k];
+        total += power;
+        if (f < 350) low += power;
+        if (f > 5000) top += power;
+      }
+      return { low: low / (total || 1), top: top / (total || 1) };
+    }
+
+    function drumType(data, start, end, sr) {
+      const { low, top } = bandShares(data.subarray(0, end), start, sr);
+      if (low > 0.5) return "kick";
+      if (top > 0.55) return "hat";
+      // Short, clicky sounds are percussion; longer noisy ones are snare
+      const step = Math.round(sr * 0.005);
+      const env = [];
+      for (let i = start; i + step <= Math.min(end, start + sr * 0.2); i += step) {
+        let e = 0;
+        for (let j = i; j < i + step; j++) e += data[j] * data[j];
+        env.push(Math.sqrt(e / step));
+      }
+      const peak = Math.max(...env);
+      let lastLoud = 0;
+      env.forEach((v, i) => { if (v > peak * 0.25) lastLoud = i; });
+      return (lastLoud + 1) * 0.005 < 0.035 ? "perc" : "snare";
+    }
+
+    // Tempo that best explains the gaps between hits, preferring one close to the project tempo
+    function fitTempo(times, projectBpm) {
+      const offsetFor = step => {
+        const angles = times.map(t => 2 * Math.PI * (t / step));
+        const x = angles.reduce((a, g) => a + Math.cos(g), 0), y = angles.reduce((a, g) => a + Math.sin(g), 0);
+        return Math.atan2(y, x) / (2 * Math.PI) * step;
+      };
+      let best = { bpm: projectBpm, score: Infinity };
+      if (times.length >= 3) {
+        for (let bpm = 60; bpm <= 180; bpm++) {
+          const step = 30 / bpm, offset = offsetFor(step);
+          const miss = times.reduce((a, t) => { const x = (t - offset) / step; return a + Math.abs(x - Math.round(x)); }, 0) / times.length;
+          const score = miss + 0.12 * Math.abs(Math.log2(bpm / projectBpm));
+          if (score < best.score) best = { bpm, score };
+        }
+      }
+      return { bpm: best.bpm, offset: offsetFor(30 / best.bpm) };
+    }
+
     function extractBeatboxGrid(audioBuffer) {
       const data = audioBuffer.getChannelData(0);
       const sr = audioBuffer.sampleRate;
-      const totalSteps = 16;
-      const stepLen = Math.max(1, Math.floor(data.length / totalSteps));
-      const energies = [];
-      const zcrs = [];
-
-      for (let s = 0; s < totalSteps; s++) {
-        const start = s * stepLen;
-        const end = Math.min(data.length, start + stepLen);
-        let e = 0, z = 0;
-        for (let i = start + 1; i < end; i++) {
-          e += data[i] * data[i];
-          if ((data[i] >= 0 && data[i - 1] < 0) || (data[i] < 0 && data[i - 1] >= 0)) z++;
-        }
-        energies.push(Math.sqrt(e / Math.max(1, end - start)));
-        zcrs.push(z / Math.max(1, end - start));
-      }
-
-      const avgE = energies.reduce((a, b) => a + b, 0) / totalSteps;
-      const thres = Math.max(0.015, avgE * 0.72);
       const grid = { kick: Array(16).fill(0), snare: Array(16).fill(0), hat: Array(16).fill(0), perc: Array(16).fill(0) };
-
-      for (let s = 0; s < totalSteps; s++) {
-        if (energies[s] > thres) {
-          if (zcrs[s] < 0.06) grid.kick[s] = 1;
-          else if (zcrs[s] < 0.14) grid.snare[s] = 1;
-          else if (zcrs[s] < 0.24) grid.perc[s] = 1;
-          else grid.hat[s] = 1;
-        }
-      }
+      const hits = beatHits(data, sr);
+      if (!hits.length) return grid;
+      // The first hit is beat one, so silence before and after doesn't move anything
+      const times = hits.map(h => (h - hits[0]) / sr);
+      const { bpm, offset } = fitTempo(times, state.bpm);
+      const step = 30 / bpm;
+      const first = Math.round((times[0] - offset) / step);
+      let dropped = 0;
+      hits.forEach((h, i) => {
+        const slot = Math.round((times[i] - offset) / step) - first;
+        if (slot < 0 || slot > 15) { dropped++; return; }
+        grid[drumType(data, h, hits[i + 1] || data.length, sr)][slot] = 1;
+      });
+      Object.defineProperty(grid, "heard", { value: { bpm, dropped } });
       return grid;
     }
 
@@ -1891,9 +1977,8 @@
       if (!isRecording) {
         try {
           micStream = await navigator.mediaDevices.getUserMedia({
-            audio: state.captureMode === "hum"
-              ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-              : true
+            // Phone voice processing distorts hums and can swallow percussive sounds
+            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
           });
           const ctx = ensureAudio();
           const src = ctx.createMediaStreamSource(micStream);
@@ -1961,7 +2046,10 @@
                 state.lastBeatGrid = extractBeatboxGrid(audioBuffer);
                 renderDrumGrid();
                 const hits = Object.values(state.lastBeatGrid).flat().filter(Boolean).length;
-                status.textContent = `Detected ${hits} beatbox hits!`;
+                const heard = state.lastBeatGrid.heard;
+                status.textContent = !heard
+                  ? "No hits found — try closer to the mic"
+                  : `Detected ${hits} beatbox hits at about ${heard.bpm} BPM${heard.dropped ? " (only the first 16 steps kept)" : ""}`;
                 showToast(`Captured ${hits} drum hits — tap Audition Take`);
               }
             } catch (err) {
