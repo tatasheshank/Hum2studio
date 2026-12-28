@@ -1,6 +1,6 @@
 // api/producer.ts
 // Serverless AI Producer proxy for Hum2Studio (Vercel Functions / Netlify / Node runtime).
-// Keeps GEMINI_API_KEY off the browser client and returns structured JSON for one-click apply.
+// Keeps GROQ_API_KEY off the browser client and returns structured JSON for one-click apply.
 
 export interface ProducerRequest {
   prompt: string;
@@ -43,9 +43,9 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ error: "Method not allowed" });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GROQ_API_KEY;
   if (!apiKey) {
-    return res.status(500).json({ error: "Missing GEMINI_API_KEY on server" });
+    return res.status(500).json({ error: "Missing GROQ_API_KEY on server" });
   }
 
   try {
@@ -54,48 +54,49 @@ export default async function handler(req: any, res: any) {
     if (!userPrompt) {
       return res.status(400).json({ error: "Prompt is required" });
     }
-    // This endpoint is public: cap what one request can send to Gemini
+    // This endpoint is public: cap what one request can send to Groq
     if (userPrompt.length > 1000 || JSON.stringify(body.blueprint || {}).length > 100_000) {
       return res.status(413).json({ error: "Request too large" });
     }
 
-    const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
 
-    const payload = {
-      systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: JSON.stringify({
-                prompt: userPrompt,
-                currentProject: body.blueprint || {},
-              }),
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        responseMimeType: "application/json",
-        temperature: 0.6,
-      },
+    // Send only what the producer needs: the free plan caps tokens per minute
+    const bp = body.blueprint || {};
+    const currentProject = {
+      title: bp.title,
+      bpm: bp.bpm,
+      key: bp.key,
+      durationSeconds: bp.durationSeconds,
+      sections: (bp.sections || []).map((s) => ({ name: s.name, start: s.start, end: s.end })),
+      tracks: (bp.tracks || []).map((t) => ({ name: t.name, role: t.role, instrument: t.instrument })),
     };
 
-    const apiRes = await fetch(endpoint, {
+    const payload = {
+      model,
+      messages: [
+        { role: "system", content: SYSTEM_INSTRUCTION },
+        { role: "user", content: JSON.stringify({ prompt: userPrompt, currentProject }) },
+      ],
+      response_format: { type: "json_object" },
+      temperature: 0.6,
+      max_completion_tokens: 1024,
+      ...(model.startsWith("openai/gpt-oss") ? { reasoning_effort: "low" } : {}),
+    };
+
+    const apiRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify(payload),
     });
 
     if (!apiRes.ok) {
       const errText = await apiRes.text();
-      return res.status(apiRes.status).json({ error: "Gemini API error", details: errText });
+      return res.status(apiRes.status).json({ error: "Groq API error", details: errText });
     }
 
     const data = await apiRes.json();
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    const rawText = data?.choices?.[0]?.message?.content || "{}";
     const suggestion = JSON.parse(rawText);
 
     return res.status(200).json({
