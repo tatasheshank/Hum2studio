@@ -744,6 +744,20 @@
   <div id="toast" class="toast"></div>
 
   <script>
+    // ---------- FEATURE FLAGS ----------
+    // pricing: false = everything is free (testing). true = Creator Pro features are locked.
+    // After changing it, raise CACHE_NAME in sw.js so installed apps pick it up.
+    const FLAGS = { pricing: false };
+
+    // No login or billing yet, so nobody is Pro. Replace with a real plan check when they exist.
+    // This only locks the app's buttons: the backend must enforce plans itself.
+    function hasProAccess() { return !FLAGS.pricing; }
+    function requirePro(feature) {
+      if (hasProAccess()) return true;
+      showToast(`${feature} is a Creator Pro feature`);
+      return false;
+    }
+
     // ---------- CONSTANTS ----------
     const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
     const KEY_ROOTS = {
@@ -1856,7 +1870,7 @@
             try {
               const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
               // Try Phase 2 Python Worker first if configured
-              if (CONFIG.workerBase) {
+              if (CONFIG.workerBase && hasProAccess()) {
                 try {
                   status.textContent = "Analyzing with Phase 2 worker…";
                   const fd = new FormData();
@@ -2339,7 +2353,7 @@
     function quickPrompt(txt) { document.getElementById("aiPrompt").value = txt; runAIProducer(); }
     async function runAIProducer() {
       const rawPrompt = (document.getElementById("aiPrompt").value || "").trim();
-      if (CONFIG.apiBase && rawPrompt) {
+      if (CONFIG.apiBase && rawPrompt && hasProAccess()) {
         try {
           showToast("Asking AI Producer…");
           const res = await fetch(`${CONFIG.apiBase}/api/producer`, {
@@ -2634,6 +2648,7 @@
     }
 
     async function renderCloudStems() {
+      if (!requirePro("Cloud stem rendering")) return;
       const statusEl = document.getElementById("renderStatus");
       if (!CONFIG.workerBase) {
         statusEl.style.display = "block";
@@ -2909,6 +2924,7 @@
 
     // ---------- COMMERCIAL LICENSE CERTIFICATE & SHARE LINK ----------
     function downloadLicenseCert() {
+      if (!requirePro("The license certificate")) return;
       const certId = "H2S-" + Date.now().toString(36).toUpperCase();
       const issued = new Date().toISOString();
       const certHtml = `<!DOCTYPE html>
