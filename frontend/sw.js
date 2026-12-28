@@ -1,4 +1,4 @@
-const CACHE_NAME = "hum2studio-v13";
+const CACHE_NAME = "hum2studio-v14";
 const ASSETS = [
   "./",
   "./index.html",

@@ -1568,10 +1568,15 @@
         return Object.keys(DRUM_MIDI).filter(d => grid[d] && grid[d][step]).map(d => ({ drum: d, gain: vol }));
       }
       if (t.role === "melody") {
-        const notes = (t.notes && t.notes.length) ? t.notes : state.lastHumNotes;
-        const note = notes[wrap(localBeat, notes.length)];
-        const dur = Math.min(beatDur * 1.4, Math.max(0.18, note ? note.dur : beatDur * 0.8));
-        return [{ instrument: t.instrument, pitch: note ? note.pitch : root, dur, gain: vol }];
+        // The take loops as recorded, padded to whole bars, so its rhythm is kept
+        let notes = (t.notes && t.notes.length) ? t.notes : state.lastHumNotes;
+        if (!notes.length) notes = [{ pitch: root, start: 0, dur: beatDur * 0.8 }];
+        const length = Math.max(...notes.map(n => n.start + n.dur));
+        const loopBeats = Math.max(1, Math.ceil(length / (beatDur * 4) - 0.001)) * 4;
+        const pos = wrap(localBeat, loopBeats) * beatDur;
+        return notes
+          .filter(n => n.start >= pos - 1e-6 && n.start < pos + beatDur - 1e-6)
+          .map(n => ({ instrument: t.instrument, pitch: n.pitch, at: n.start - pos, dur: Math.max(0.12, n.dur), gain: vol }));
       }
       if (t.role === "bass" && wrap(localBeat, 2) === 0) {
         return [{ instrument: t.instrument || "Sub Bass", pitch: root - 24, dur: beatDur * 0.9, gain: vol * 0.85 }];
@@ -1591,8 +1596,9 @@
       for (let b = 0; b * beatDur < state.duration; b++) {
         const hits = trackStepHits(t, b, b * beatDur);
         if (!hits.length) continue;
-        const start = b * beatDur + beatOffset(b, beatDur);
+        const beatStart = b * beatDur + beatOffset(b, beatDur);
         hits.forEach(h => {
+          const start = beatStart + (h.at || 0);
           const ev = {
             pitch: Math.max(0, Math.min(127, Math.round(h.drum ? DRUM_MIDI[h.drum] : h.pitch))),
             start,
@@ -1619,7 +1625,7 @@
         const now = ctx.currentTime + beatOffset(beatIdx, beatDur);
         hits.forEach(h => {
           if (h.drum) playDrumHit(ctx, t.instrument, h.drum, now, h.gain);
-          else playNaturalOrSynth(ctx, h.instrument, h.pitch, now, h.dur, h.gain);
+          else playNaturalOrSynth(ctx, h.instrument, h.pitch, now + (h.at || 0), h.dur, h.gain);
         });
       });
     }
@@ -2187,7 +2193,9 @@
         id: "t_" + Date.now(),
         name: `${state.captureMode === "hum" ? "Hum" : "Beatbox"} (${sec.name})`,
         role, instrument: inst, color: colors[role], muted: false, solo: false, volume: 0.85,
-        clips: [{ id: "c_" + Date.now(), label: inst, start: sec.start, end: sec.end }]
+        // shift makes the take begin on the clip's first beat, not wherever the song happens to be
+        clips: [{ id: "c_" + Date.now(), label: inst, start: sec.start, end: sec.end,
+          shift: Math.ceil(sec.start / (60 / state.bpm) - 0.001) * (60 / state.bpm) }]
       };
       if (role === "melody") track.notes = JSON.parse(JSON.stringify(state.lastHumNotes));
       else track.beatGrid = JSON.parse(JSON.stringify(state.lastBeatGrid));
@@ -2626,7 +2634,7 @@
           const when = sec + beatOffset(b, beatDur);
           hits.forEach(h => {
             if (h.drum) playDrumHit(off, t.instrument, h.drum, when, h.gain);
-            else playInstrumentNote(off, h.instrument, midiToFreq(h.pitch), when, h.dur, h.gain);
+            else playInstrumentNote(off, h.instrument, midiToFreq(h.pitch), when + (h.at || 0), h.dur, h.gain);
           });
         });
       }
