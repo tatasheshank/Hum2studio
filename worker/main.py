@@ -62,8 +62,8 @@ MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024
 JOBS: Dict[str, Dict[str, Any]] = {}
 
 KEY_ROOTS = {
-    "C Major": 0, "A Minor": 9, "D Minor": 2,
-    "E Minor": 4, "G Major": 7, "F Minor": 5,
+    "C Major": 0, "C# Major": 1, "D Major": 2, "Eb Major": 3, "E Major": 4, "F Major": 5, "F# Major": 6, "G Major": 7, "Ab Major": 8, "A Major": 9, "Bb Major": 10, "B Major": 11,
+    "C Minor": 0, "C# Minor": 1, "D Minor": 2, "Eb Minor": 3, "E Minor": 4, "F Minor": 5, "F# Minor": 6, "G Minor": 7, "Ab Minor": 8, "A Minor": 9, "Bb Minor": 10, "B Minor": 11,
 }
 MAJOR_SCALE = {0, 2, 4, 5, 7, 9, 11}
 MINOR_SCALE = {0, 2, 3, 5, 7, 8, 10}

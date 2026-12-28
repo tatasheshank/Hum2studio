@@ -347,11 +347,29 @@
           <label>Key</label>
           <select id="keySelect" onchange="updateMeta()">
             <option>C Major</option>
-            <option>A Minor</option>
-            <option selected>D Minor</option>
-            <option>E Minor</option>
+            <option>C# Major</option>
+            <option>D Major</option>
+            <option>Eb Major</option>
+            <option>E Major</option>
+            <option>F Major</option>
+            <option>F# Major</option>
             <option>G Major</option>
+            <option>Ab Major</option>
+            <option>A Major</option>
+            <option>Bb Major</option>
+            <option>B Major</option>
+            <option>C Minor</option>
+            <option>C# Minor</option>
+            <option selected>D Minor</option>
+            <option>Eb Minor</option>
+            <option>E Minor</option>
             <option>F Minor</option>
+            <option>F# Minor</option>
+            <option>G Minor</option>
+            <option>Ab Minor</option>
+            <option>A Minor</option>
+            <option>Bb Minor</option>
+            <option>B Minor</option>
           </select>
         </div>
 
@@ -464,6 +482,10 @@
           <label class="toggle-line">
             <span>Auto-tune detected notes to selected Key</span>
             <input type="checkbox" id="snapKeyToggle" checked />
+          </label>
+          <label class="toggle-line">
+            <span>Auto-pick the Key from your hum</span>
+            <input type="checkbox" id="autoKeyToggle" checked />
           </label>
           <label class="toggle-line">
             <span>Natural SoundFont Samples <small id="sfStatus" style="color:var(--accent-2); font-weight:600;">(Ready)</small></span>
@@ -761,7 +783,8 @@
     // ---------- CONSTANTS ----------
     const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
     const KEY_ROOTS = {
-      "C Major": 60, "A Minor": 57, "D Minor": 62, "E Minor": 64, "G Major": 55, "F Minor": 53
+      "C Major": 60, "C# Major": 61, "D Major": 62, "Eb Major": 63, "E Major": 64, "F Major": 53, "F# Major": 54, "G Major": 55, "Ab Major": 56, "A Major": 57, "Bb Major": 58, "B Major": 59,
+      "C Minor": 60, "C# Minor": 61, "D Minor": 62, "Eb Minor": 63, "E Minor": 64, "F Minor": 53, "F# Minor": 54, "G Minor": 55, "Ab Minor": 56, "A Minor": 57, "Bb Minor": 58, "B Minor": 59
     };
     const MAJOR_SCALE = [0,2,4,5,7,9,11];
     const MINOR_SCALE = [0,2,3,5,7,8,10];
@@ -772,6 +795,31 @@
     }
 
     function midiToFreq(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+    // Key of a sung phrase (Krumhansl-Schmuckler), or null if there is too little to judge
+    function detectKey(notes, current) {
+      const weight = Array(12).fill(0);
+      notes.forEach((n, i) => {
+        // Tunes tend to start, and especially end, on the home note
+        const bonus = i === notes.length - 1 ? 2 : i === 0 ? 1.3 : 1;
+        weight[((Math.round(n.value) % 12) + 12) % 12] += n.dur * bonus;
+      });
+      if (weight.filter(Boolean).length < 3) return null;
+      const profiles = {
+        Major: [6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88],
+        Minor: [6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17]
+      };
+      const centred = v => { const m = v.reduce((a, b) => a + b, 0) / v.length; return v.map(x => x - m); };
+      const w = centred(weight), size = v => Math.hypot(...v);
+      let best = null, bestScore = -Infinity;
+      Object.keys(KEY_ROOTS).forEach(name => {
+        const p = centred(profiles[name.split(" ")[1]]), root = KEY_ROOTS[name] % 12;
+        let score = w.reduce((a, x, pc) => a + x * p[(pc - root + 12) % 12], 0) / (size(w) * size(p));
+        if (name === current) score += 0.03; // don't switch keys over a near tie
+        if (score > bestScore) { bestScore = score; best = name; }
+      });
+      return best;
+    }
 
     function snapMidiToKey(midi, keyName) {
       const root = (KEY_ROOTS[keyName] || 60) % 12;
@@ -1795,15 +1843,20 @@
 
       const snap = document.getElementById("snapKeyToggle").checked;
       const offset = segments[0].first;
-      return segments.map((g, k) => {
+      const heard = document.getElementById("autoKeyToggle").checked
+        ? detectKey(segments.map((g, k) => ({ value: values[k] - tuning, dur: g.pitches.length * hopSec })), state.key)
+        : null;
+      const notes = segments.map((g, k) => {
         const value = values[k] - tuning;
-        const note = snap ? snapMidiToKey(value, state.key) : Math.round(value);
+        const note = snap ? snapMidiToKey(value, heard || state.key) : Math.round(value);
         return {
           pitch: Math.max(40, Math.min(88, note)),
           start: Number(((g.first - offset) * hopSec).toFixed(2)),
           dur: Number(Math.max(0.12, g.pitches.length * hopSec).toFixed(2))
         };
       });
+      Object.defineProperty(notes, "key", { value: heard });
+      return notes;
     }
 
     // Beatbox: one-shot classification of each hit, placed on a 16-step (8th note) grid
@@ -2041,8 +2094,13 @@
                 const detected = extractHumNotes(audioBuffer);
                 if (detected.length) {
                   state.lastHumNotes = detected;
+                  if (detected.key) {
+                    state.key = detected.key;
+                    document.getElementById("keySelect").value = state.key;
+                    updateJSON();
+                  }
                   renderPianoRoll();
-                  status.textContent = `Detected ${detected.length} real hum notes!`;
+                  status.textContent = `Detected ${detected.length} real hum notes${detected.key ? ` in ${detected.key}` : ""}!`;
                   showToast(`Captured ${detected.length} notes — tap Audition Take`);
                 } else {
                   status.textContent = "No clear pitch found — try humming louder";
