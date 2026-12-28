@@ -54,8 +54,12 @@ export default async function handler(req: any, res: any) {
     if (!userPrompt) {
       return res.status(400).json({ error: "Prompt is required" });
     }
+    // This endpoint is public: cap what one request can send to Gemini
+    if (userPrompt.length > 1000 || JSON.stringify(body.blueprint || {}).length > 100_000) {
+      return res.status(413).json({ error: "Request too large" });
+    }
 
-    const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+    const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
     const payload = {

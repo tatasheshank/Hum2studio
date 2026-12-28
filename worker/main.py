@@ -56,6 +56,8 @@ REGIONAL_SOUNDFONT_MAP: Dict[str, str] = {
     "Dholak / Tabla Kit": os.getenv("SF2_TABLA", SOUNDFONT_PATH),
 }
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+# The worker is public: cap recording uploads
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024
 
 JOBS: Dict[str, Dict[str, Any]] = {}
 
@@ -81,6 +83,13 @@ GM_PROGRAM_MAP: Dict[str, int] = {
     "Analog Synth": 81, "Warm Pad": 89, "Pluck Synth": 82, "Arp Synth": 80,
     "Choir Pad": 52, "8-Bit Chiptune": 80, "Rhodes Bed": 4, "Deep String Pad": 48,
 }
+
+
+async def read_capped(upload: UploadFile) -> bytes:
+    data = await upload.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Recording is too large")
+    return data
 
 
 def snap_midi_to_key(midi_note: float, key_name: str) -> int:
@@ -310,7 +319,7 @@ async def analyze_hum(
         raw_path = os.path.join(tmp, f"input{suffix}")
         wav_path = os.path.join(tmp, "mono.wav")
         with open(raw_path, "wb") as f:
-            f.write(await audio.read())
+            f.write(await read_capped(audio))
         convert_to_wav(raw_path, wav_path, sample_rate=22050)
         y, sr = librosa.load(wav_path, sr=22050, mono=True)
         tempo_arr, _ = librosa.beat.beat_track(y=y, sr=sr)
@@ -346,7 +355,7 @@ async def analyze_beatbox(audio: UploadFile = File(...), bpm: float = Form(96.0)
         raw_path = os.path.join(tmp, f"input{suffix}")
         wav_path = os.path.join(tmp, "mono.wav")
         with open(raw_path, "wb") as f:
-            f.write(await audio.read())
+            f.write(await read_capped(audio))
         convert_to_wav(raw_path, wav_path, sample_rate=22050)
         y, sr = librosa.load(wav_path, sr=22050, mono=True)
         if len(y) == 0:
