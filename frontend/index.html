@@ -2351,12 +2351,17 @@
 
     // ---------- AI PRODUCER ----------
     function quickPrompt(txt) { document.getElementById("aiPrompt").value = txt; runAIProducer(); }
+    // Hosted producer, used unless another API URL is set in Backend settings.
+    // Deliberately not the default for save/share: those endpoints only keep data in memory.
+    const PRODUCER_BASE = "https://hum2studio-api.vercel.app";
+
     async function runAIProducer() {
       const rawPrompt = (document.getElementById("aiPrompt").value || "").trim();
-      if (CONFIG.apiBase && rawPrompt && hasProAccess()) {
+      const producerBase = CONFIG.apiBase || PRODUCER_BASE;
+      if (rawPrompt && hasProAccess()) {
         try {
           showToast("Asking AI Producer…");
-          const res = await fetch(`${CONFIG.apiBase}/api/producer`, {
+          const res = await fetch(`${producerBase}/api/producer`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ prompt: rawPrompt, blueprint: getBlueprint() })
