@@ -298,6 +298,11 @@
       max-width: 440px; width: 100%; padding: 18px; display: flex; flex-direction: column; gap: 12px;
     }
 
+    .list { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow-y: auto; font-size: 12px; }
+    .list-row { display: flex; gap: 6px; align-items: center; }
+    .list-info { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+    .list-info small { opacity: 0.7; font-size: 10px; }
+
     .note-bar { cursor: pointer; transition: outline 0.1s; }
     .note-bar.selected { outline: 2px solid #fff; z-index: 5; background: linear-gradient(90deg, #06b6d4, #67e8f9); color: #090b10; font-weight: 700; }
     .note-tools { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; justify-content: space-between; margin-top: 4px; }
@@ -386,6 +391,7 @@
           <span class="beat-dot" id="bd3"></span>
         </div>
 
+        <button class="btn btn-sm" onclick="openProjectsModal()">Projects</button>
         <button class="btn btn-sm" onclick="saveProject()">Save</button>
         <button class="btn btn-sm" onclick="newProject()">New</button>
         <button id="installBtn" class="btn btn-sm btn-green" style="display:none;" onclick="installPWA()">📲 Install</button>
@@ -543,6 +549,10 @@
             <button class="btn btn-primary" style="justify-content:center; padding:9px;" onclick="addCaptureToTimeline()">
               ➕ Add to Timeline
             </button>
+          </div>
+          <div class="field">
+            <label>Saved Recordings</label>
+            <div id="recordingList" class="list"></div>
           </div>
         </div>
       </section>
@@ -741,6 +751,19 @@
       <div style="display:flex; gap:8px; justify-content:flex-end;">
         <button class="btn" onclick="closeSettingsModal()">Cancel</button>
         <button class="btn btn-primary" onclick="saveBackendSettings()">Save Endpoints</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PROJECTS MODAL -->
+  <div id="projectsModal" class="modal-bg" onclick="if(event.target===this) closeProjectsModal()">
+    <div class="modal">
+      <h3 style="font-size:15px;">Projects</h3>
+      <div id="projectList" class="list"></div>
+      <p style="font-size:11px; opacity:0.7;">Saved only in this browser. Clearing its data deletes them.</p>
+      <div style="display:flex; gap:8px; justify-content:flex-end;">
+        <button class="btn" onclick="closeProjectsModal()">Close</button>
+        <button class="btn btn-primary" onclick="newProject()">New Project</button>
       </div>
     </div>
   </div>
@@ -1689,6 +1712,7 @@
         tick();
       } else {
         cancelAnimationFrame(rafId);
+        stopClips();
         if (vid.style.display !== "none") vid.pause();
       }
     }
@@ -1698,6 +1722,7 @@
       state.currentTime = 0;
       lastBeatIdx = -1;
       cancelAnimationFrame(rafId);
+      stopClips();
       document.getElementById("playBtn").textContent = "▶ Play";
       const vid = document.getElementById("videoPlayer");
       if (vid.style.display !== "none") { vid.pause(); vid.currentTime = 0; }
@@ -1724,6 +1749,7 @@
         playSynthStep(beatIdx, state.currentTime);
       }
 
+      syncClips();
       updatePlayhead();
       rafId = requestAnimationFrame(tick);
     }
@@ -2049,6 +2075,7 @@
           mediaRecorder.onstop = async () => {
             try {
               const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+              if (blob.size) storeRecording(blob, state.captureMode);
               // Try Phase 2 Python Worker first if configured
               if (CONFIG.workerBase && hasProAccess()) {
                 try {
@@ -2395,14 +2422,14 @@
       const groups = INSTRUMENT_GROUPS[t.role === "drums" ? "beatbox" : "hum"];
       const sel = document.getElementById("trackInstInput");
       sel.innerHTML = "";
-      groups.forEach(g => {
+      (t.role === "audio" ? [] : groups).forEach(g => {
         const og = document.createElement("optgroup");
         og.label = g.label;
         g.items.forEach(name => og.appendChild(new Option(name, name)));
         sel.appendChild(og);
       });
       // Keep an instrument that isn't in the list (e.g. suggested by the AI producer)
-      if (!groups.some(g => g.items.includes(t.instrument))) sel.appendChild(new Option(t.instrument, t.instrument));
+      if (t.role === "audio" || !groups.some(g => g.items.includes(t.instrument))) sel.appendChild(new Option(t.instrument, t.instrument));
       sel.value = t.instrument;
       const clip = (t.clips || [])[0] || { start: 0, end: state.duration };
       document.getElementById("trackNameInput").value = t.name;
@@ -2431,7 +2458,9 @@
       t.name = document.getElementById("trackNameInput").value.trim() || t.name;
       t.instrument = document.getElementById("trackInstInput").value;
       const clip = (t.clips || [])[0] || { id: "c_" + Date.now() };
-      t.clips = [{ ...clip, label: t.instrument, start, end }, ...(t.clips || []).slice(1)];
+      // A recording moves with its new start time; other tracks just take the new times
+      const moved = t.role === "audio" ? { label: clip.label, shift: (clip.shift || 0) + start - clip.start } : { label: t.instrument };
+      t.clips = [{ ...clip, ...moved, start, end }, ...(t.clips || []).slice(1)];
       if (document.getElementById("trackTakeInput").checked) {
         if (t.role === "melody") t.notes = JSON.parse(JSON.stringify(state.lastHumNotes));
         else t.beatGrid = JSON.parse(JSON.stringify(state.lastBeatGrid));
@@ -2696,6 +2725,10 @@
           });
         });
       }
+      for (const t of audible.filter(x => x.role === "audio")) {
+        const loaded = await loadRecording(t.audioId);
+        if (loaded) (t.clips || []).forEach(c => startClip(off, loaded, c, t.volume, c.start, c.start));
+      }
       return off.startRendering();
     }
 
@@ -2743,7 +2776,7 @@
 
       const channels = [0,1,2,3,4,5,6,7,8,10,11,12,13,14,15]; // 9 is reserved for drums
       let next = 0;
-      state.tracks.filter(isAudible).forEach(t => {
+      state.tracks.filter(t => isAudible(t) && t.role !== "audio").forEach(t => {
         const isDrums = t.role === "drums";
         const ch = isDrums ? 9 : channels[next++ % channels.length];
         const name = Array.from(new TextEncoder().encode(t.name || "Track"));
@@ -2772,7 +2805,12 @@
 
     async function saveProject() {
       const bp = getBlueprint();
-      localStorage.setItem("hum2studio_project", JSON.stringify(bp));
+      try {
+        await storeProject();
+      } catch (e) {
+        showToast("Couldn't save. Storage may be full or blocked");
+        return;
+      }
       if (location.hash) history.replaceState(null, "", location.pathname + location.search);
       if (CONFIG.apiBase) {
         try {
@@ -3223,21 +3261,304 @@
       }
     }
 
-    function restoreSavedProject() {
+    async function restoreSavedProject() {
       try {
-        if (applyBlueprint(JSON.parse(localStorage.getItem("hum2studio_project")))) {
-          showToast(`Restored saved project: ${state.title}`);
+        // Move the single project saved by earlier versions into the list, once
+        const old = localStorage.getItem("hum2studio_project");
+        if (old && !localStorage.getItem("hum2studio_migrated")) {
+          if (applyBlueprint(JSON.parse(old))) await storeProject();
+          localStorage.setItem("hum2studio_migrated", "1");
         }
+        const p = currentProjectId && await dbGet("projects", currentProjectId);
+        if (!p) return setCurrentProject(null);
+        if (Array.isArray(p.humNotes)) state.lastHumNotes = p.humNotes;
+        if (p.beatGrid) state.lastBeatGrid = p.beatGrid;
+        if (!applyBlueprint(p.blueprint)) return;
+        renderPianoRoll();
+        renderDrumGrid();
+        showToast(`Opened project: ${state.title}`);
       } catch (e) {
         showToast("Couldn't restore the saved project");
       }
     }
 
-    function newProject() {
-      if (!confirm("Start a new project? This removes the project saved in this browser.")) return;
-      localStorage.removeItem("hum2studio_project");
+    // ---------- PROJECTS & RECORDINGS (stored in this browser) ----------
+    let currentProjectId = localStorage.getItem("hum2studio_current");
+    let dbPromise = null;
+
+    function openDB() {
+      if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open("hum2studio", 1);
+        req.onupgradeneeded = () => {
+          req.result.createObjectStore("projects", { keyPath: "id" });
+          req.result.createObjectStore("recordings", { keyPath: "id" }).createIndex("projectId", "projectId");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => { dbPromise = null; reject(req.error); };
+      });
+      return dbPromise;
+    }
+
+    // Runs one request and resolves when its transaction has committed
+    async function dbDo(store, mode, fn) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(store, mode);
+        const req = fn(tx.objectStore(store));
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = tx.onabort = () => reject(tx.error);
+      });
+    }
+    const dbGet = (store, id) => dbDo(store, "readonly", s => s.get(id));
+    const dbAll = store => dbDo(store, "readonly", s => s.getAll());
+    const dbPut = (store, value) => dbDo(store, "readwrite", s => s.put(value));
+    const dbDelete = (store, id) => dbDo(store, "readwrite", s => s.delete(id));
+    const recordingsOf = async projectId =>
+      (await dbDo("recordings", "readonly", s => s.index("projectId").getAll(projectId))).sort((a, b) => a.createdAt - b.createdAt);
+    const newId = prefix => `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+    function setCurrentProject(id) {
+      currentProjectId = id;
+      if (id) localStorage.setItem("hum2studio_current", id);
+      else localStorage.removeItem("hum2studio_current");
+    }
+
+    // Writes the open project, creating it the first time
+    let storing = Promise.resolve();
+    function storeProject() {
+      const run = async () => {
+        const id = currentProjectId || newId("p");
+        await dbPut("projects", {
+          id, title: state.title, updatedAt: Date.now(), blueprint: getBlueprint(),
+          humNotes: state.lastHumNotes, beatGrid: state.lastBeatGrid
+        });
+        setCurrentProject(id);
+        if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+        return id;
+      };
+      storing = storing.then(run, run); // one at a time, so two calls can't create two projects
+      return storing;
+    }
+
+    async function openProjectsModal() {
+      document.getElementById("projectsModal").classList.add("open");
+      const list = document.getElementById("projectList");
+      try {
+        const projects = (await dbAll("projects")).sort((a, b) => b.updatedAt - a.updatedAt);
+        const recordings = await dbAll("recordings");
+        list.textContent = projects.length ? "" : "No saved projects yet. Tap Save to keep this one.";
+        projects.forEach(p => {
+          const row = document.createElement("div");
+          row.className = "list-row";
+          const info = document.createElement("div");
+          info.className = "list-info";
+          const name = document.createElement("strong");
+          name.textContent = p.title + (p.id === currentProjectId ? " (open)" : "");
+          const meta = document.createElement("small");
+          meta.textContent = `${new Date(p.updatedAt).toLocaleString()} · ${recordings.filter(r => r.projectId === p.id).length} recordings`;
+          info.append(name, meta);
+          row.append(info,
+            listButton("Open", () => openProject(p.id), p.id === currentProjectId),
+            listButton("Rename", () => renameProject(p.id)),
+            listButton("🗑", () => deleteProject(p.id), false, "Delete project"));
+          list.appendChild(row);
+        });
+      } catch (e) {
+        list.textContent = "This browser isn't allowing storage, so projects can't be listed.";
+      }
+    }
+
+    function closeProjectsModal() { document.getElementById("projectsModal").classList.remove("open"); }
+
+    function listButton(text, onClick, disabled, label) {
+      const b = document.createElement("button");
+      b.className = "btn btn-sm";
+      b.textContent = text;
+      b.disabled = !!disabled;
+      if (label) { b.title = label; b.setAttribute("aria-label", label); }
+      b.onclick = onClick;
+      return b;
+    }
+
+    function reloadWithoutShare() {
       history.replaceState(null, "", location.pathname + location.search);
       location.reload();
+    }
+
+    async function openProject(id) {
+      try {
+        if (currentProjectId) await storeProject(); // keep edits to the one being left
+        else if (!confirm("The project on screen isn't saved. Open the other one anyway?")) return;
+        setCurrentProject(id);
+        reloadWithoutShare();
+      } catch (e) {
+        showToast("Couldn't open that project");
+      }
+    }
+
+    async function renameProject(id) {
+      const p = await dbGet("projects", id);
+      const title = p && (prompt("Project name", p.title) || "").trim().slice(0, 80);
+      if (!title) return;
+      if (id === currentProjectId) {
+        state.title = title;
+        document.getElementById("projectTitle").value = title;
+        await storeProject();
+      } else {
+        await dbPut("projects", { ...p, title, blueprint: { ...p.blueprint, title } });
+      }
+      openProjectsModal();
+    }
+
+    async function deleteProject(id) {
+      const p = await dbGet("projects", id);
+      if (!p || !confirm(`Delete project "${p.title}" and its recordings? This can't be undone.`)) return;
+      for (const r of await recordingsOf(id)) await dbDelete("recordings", r.id);
+      await dbDelete("projects", id);
+      if (id === currentProjectId) { setCurrentProject(null); reloadWithoutShare(); return; }
+      openProjectsModal();
+    }
+
+    async function newProject() {
+      try {
+        if (currentProjectId) await storeProject();
+        else if (!confirm("Start a new project? The one on screen isn't saved.")) return;
+      } catch (e) {
+        if (!confirm("This project couldn't be saved. Start a new one anyway?")) return;
+      }
+      setCurrentProject(null);
+      reloadWithoutShare();
+    }
+
+    // ---------- RECORDINGS ----------
+    const recordingBuffers = {};
+    let playingClips = {};
+
+    async function storeRecording(blob, kind) {
+      try {
+        const projectId = currentProjectId || await storeProject();
+        const count = (await recordingsOf(projectId)).filter(r => r.kind === kind).length;
+        await dbPut("recordings", {
+          id: newId("r"), projectId, kind, blob, createdAt: Date.now(),
+          name: `${kind === "hum" ? "Hum" : "Beatbox"} take ${count + 1}`
+        });
+        await renderRecordings();
+      } catch (e) {
+        showToast("Couldn't save the recording. Storage may be full or blocked");
+      }
+    }
+
+    function loadRecording(id) {
+      if (!recordingBuffers[id]) recordingBuffers[id] = (async () => {
+        const rec = await dbGet("recordings", id);
+        if (!rec) return null;
+        const buffer = await ensureAudio().decodeAudioData(await rec.blob.arrayBuffer());
+        const data = buffer.getChannelData(0);
+        let peak = 0;
+        for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
+        const loaded = { buffer, boost: Math.min(4, 0.8 / (peak || 1)) }; // phone mics record quietly
+        recordingBuffers[id].value = loaded;
+        return loaded;
+      })().catch(() => { delete recordingBuffers[id]; return null; });
+      return recordingBuffers[id];
+    }
+
+    async function renderRecordings() {
+      const list = document.getElementById("recordingList");
+      let recordings = [];
+      try { if (currentProjectId) recordings = await recordingsOf(currentProjectId); } catch (e) {}
+      list.textContent = recordings.length ? "" : "Your recordings are kept here.";
+      recordings.forEach(r => {
+        const row = document.createElement("div");
+        row.className = "list-row";
+        const info = document.createElement("div");
+        info.className = "list-info";
+        const name = document.createElement("strong");
+        name.textContent = r.name;
+        info.appendChild(name);
+        row.append(info,
+          listButton("▶", () => previewRecording(r), false, `Play ${r.name}`),
+          listButton("+ Timeline", () => addRecordingToTimeline(r.id)),
+          listButton("🗑", () => deleteRecording(r), false, `Delete ${r.name}`));
+        list.appendChild(row);
+      });
+    }
+
+    let previewAudio = null;
+    function previewRecording(r) {
+      if (previewAudio) { previewAudio.pause(); URL.revokeObjectURL(previewAudio.src); }
+      previewAudio = new Audio(URL.createObjectURL(r.blob));
+      previewAudio.play().catch(() => showToast("This browser can't play that recording"));
+    }
+
+    async function addRecordingToTimeline(id) {
+      const rec = await dbGet("recordings", id);
+      const loaded = rec && await loadRecording(id);
+      if (!loaded) return showToast("Couldn't read that recording");
+      const sec = state.sections.find(s => s.id === document.getElementById("captureSection").value) || { start: 0 };
+      const end = Math.min(state.duration, sec.start + loaded.buffer.duration);
+      state.tracks.unshift({
+        id: "t_" + Date.now(), name: rec.name, role: "audio", instrument: "Voice recording", audioId: id,
+        color: "#db2777", muted: false, solo: false, volume: 0.85,
+        // shift is where the recording's first moment sits, so cropping the left edge skips into it
+        clips: [{ id: "c_" + Date.now(), label: rec.name, start: sec.start, end, shift: sec.start }]
+      });
+      renderTimeline(); updateJSON();
+      storeProject().catch(() => {});
+      showToast(`Added ${rec.name} to the timeline`);
+    }
+
+    async function deleteRecording(r) {
+      const used = state.tracks.filter(t => t.audioId === r.id).length;
+      if (!confirm(`Delete "${r.name}"${used ? " and its timeline track" : ""}? This can't be undone.`)) return;
+      await dbDelete("recordings", r.id);
+      delete recordingBuffers[r.id];
+      if (used) {
+        state.tracks = state.tracks.filter(t => t.audioId !== r.id);
+        renderTimeline(); updateJSON();
+        await storeProject();
+      }
+      renderRecordings();
+    }
+
+    // Starts one clip at song time `songTime`; returns the source, or null if nothing is left to play
+    function startClip(ctx, loaded, clip, volume, songTime, when) {
+      let offset = songTime - (clip.shift || 0), delay = 0;
+      if (offset < 0) { delay = -offset; offset = 0; }
+      const length = Math.min(clip.end - songTime - delay, loaded.buffer.duration - offset);
+      if (length <= 0) return null;
+      const src = ctx.createBufferSource(), gain = ctx.createGain();
+      src.buffer = loaded.buffer;
+      gain.gain.value = volume * loaded.boost;
+      src.connect(gain); gain.connect(ctx.destination);
+      src.start(when + delay, offset, length);
+      return src;
+    }
+
+    function stopClips() {
+      Object.values(playingClips).forEach(p => { if (p.src) p.src.stop(); });
+      playingClips = {};
+    }
+
+    // Called every frame while playing: starts, stops and restarts recordings to follow the playhead
+    function syncClips() {
+      const ctx = ensureAudio(), now = state.currentTime, wanted = {};
+      state.tracks.filter(t => t.role === "audio" && isAudible(t)).forEach(t => (t.clips || []).forEach(c => {
+        if (now < c.start || now >= c.end) return;
+        const loaded = recordingBuffers[t.audioId] && recordingBuffers[t.audioId].value;
+        if (!loaded) { loadRecording(t.audioId); return; }
+        const key = `${t.id}|${c.id}`;
+        wanted[key] = true;
+        const sig = `${c.start},${c.end},${c.shift},${t.volume}`;
+        const p = playingClips[key];
+        // Restart after an edit or a jump along the timeline
+        if (p && p.sig === sig && Math.abs(p.songTime + (ctx.currentTime - p.ctxTime) - now) < 0.3) return;
+        if (p && p.src) p.src.stop();
+        playingClips[key] = { src: startClip(ctx, loaded, c, t.volume, now, ctx.currentTime), sig, songTime: now, ctxTime: ctx.currentTime };
+      }));
+      Object.keys(playingClips).forEach(key => {
+        if (!wanted[key]) { if (playingClips[key].src) playingClips[key].src.stop(); delete playingClips[key]; }
+      });
     }
 
     // ---------- INIT ----------
@@ -3249,7 +3570,16 @@
     renderTimeline();
     updateJSON();
     // A share link wins over the saved project
-    loadSharedFromHash().then(shared => { if (!shared) restoreSavedProject(); });
+    loadSharedFromHash().then(async shared => {
+      if (shared) currentProjectId = null; // saving a shared project makes a new one
+      else await restoreSavedProject();
+      renderRecordings();
+      state.tracks.forEach(t => { if (t.audioId) loadRecording(t.audioId); });
+    });
+    // Phones close apps without warning, so keep a saved project up to date when it's hidden
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && currentProjectId) storeProject().catch(() => {});
+    });
   </script>
 </body>
 </html>
