@@ -494,6 +494,10 @@
             <input type="checkbox" id="autoKeyToggle" checked />
           </label>
           <label class="toggle-line">
+            <span>Follow my voice (slides, vibrato, loudness)</span>
+            <input type="checkbox" id="expressToggle" checked />
+          </label>
+          <label class="toggle-line">
             <span>Natural SoundFont Samples <small id="sfStatus" style="color:var(--accent-2); font-weight:600;">(Ready)</small></span>
             <input type="checkbox" id="useSoundfontToggle" checked onchange="onSoundfontToggle()" />
           </label>
@@ -1480,11 +1484,14 @@
       const dest = ensureMixBus(ctx);
       setSfStatus("(Loading sample…)", "var(--amber)");
 
-      const p = Soundfont.instrument(ctx, gmName, {
-        soundfont: "FluidR3_GM",
-        format: "mp3",
+      // Two sources for the same samples: if one host is unreachable, the other is tried
+      const from = base => Soundfont.instrument(ctx, gmName, {
+        nameToUrl: name => `${base}/FluidR3_GM/${name}-mp3.js`,
         destination: dest
-      }).then(player => {
+      });
+      const p = from("https://cdn.jsdelivr.net/gh/gleitz/midi-js-soundfonts@gh-pages")
+        .catch(() => from("https://gleitz.github.io/midi-js-soundfonts"))
+        .then(player => {
         sfCache[gmName] = player;
         delete sfLoading[gmName];
         if (reverbNode) player.connect(reverbNode);
@@ -1500,20 +1507,37 @@
       return p;
     }
 
-    function playNaturalOrSynth(ctx, instrument, midiPitch, when, dur, gainVal) {
+    // One note from the instrument's recorded samples. bend = semitone offsets across the note,
+    // which carries the slides and vibrato of the voice onto the instrument.
+    function playSample(ctx, player, midiPitch, when, dur, gainVal, bend) {
+      const key = Math.round(midiPitch);
+      const buffer = player.buffers && player.buffers[key];
+      if (!buffer) return false;
+      const length = Math.max(0.12, dur), release = 0.09;
+      const src = ctx.createBufferSource(), gain = ctx.createGain();
+      src.buffer = buffer;
+      const rate = semitones => Math.pow(2, (midiPitch - key + semitones) / 12);
+      const follow = document.getElementById("expressToggle");
+      if (bend && bend.length > 1 && follow && follow.checked) src.playbackRate.setValueCurveAtTime(Float32Array.from(bend, rate), when, length);
+      else src.playbackRate.value = rate(0);
+      const level = Math.min(2.2, gainVal * 6.5);
+      gain.gain.setValueAtTime(0, when);
+      gain.gain.linearRampToValueAtTime(level, when + 0.012);
+      gain.gain.setValueAtTime(level, when + length);
+      gain.gain.linearRampToValueAtTime(0, when + length + release);
+      src.connect(gain);
+      connectToMixBus(ctx, gain);
+      src.start(when);
+      src.stop(when + length + release);
+      return true;
+    }
+
+    function playNaturalOrSynth(ctx, instrument, midiPitch, when, dur, gainVal, bend) {
       const useSf = document.getElementById("useSoundfontToggle");
       const gmName = GM_MAP[instrument];
-      if (ctx === audioCtx && useSf && useSf.checked && gmName && sfCache[gmName]) {
-        try {
-          sfCache[gmName].play(Math.round(midiPitch), when, {
-            duration: Math.max(0.15, dur),
-            gain: Math.min(2.2, gainVal * 6.5)
-          });
-          return;
-        } catch (e) {}
-      }
-      if (ctx === audioCtx && useSf && useSf.checked && gmName && !sfCache[gmName]) {
-        preloadSoundfont(instrument);
+      if (useSf && useSf.checked && gmName) {
+        if (sfCache[gmName] && playSample(ctx, sfCache[gmName], midiPitch, when, dur, gainVal, bend)) return;
+        if (!sfCache[gmName] && ctx === audioCtx) preloadSoundfont(instrument);
       }
       playInstrumentNote(ctx, instrument, midiToFreq(midiPitch), when, dur, gainVal);
     }
@@ -1647,7 +1671,7 @@
         const pos = wrap(localBeat, loopBeats) * beatDur;
         return notes
           .filter(n => n.start >= pos - 1e-6 && n.start < pos + beatDur - 1e-6)
-          .map(n => ({ instrument: t.instrument, pitch: n.pitch, at: n.start - pos, dur: Math.max(0.12, n.dur), gain: vol }));
+          .map(n => ({ instrument: t.instrument, pitch: n.pitch, at: n.start - pos, dur: Math.max(0.12, n.dur), gain: vol * (n.vel || 1), bend: n.bend }));
       }
       if (t.role === "bass" && wrap(localBeat, 2) === 0) {
         return [{ instrument: t.instrument || "Sub Bass", pitch: root - 24, dur: beatDur * 0.9, gain: vol * 0.85 }];
@@ -1696,7 +1720,7 @@
         const now = ctx.currentTime + beatOffset(beatIdx, beatDur);
         hits.forEach(h => {
           if (h.drum) playDrumHit(ctx, t.instrument, h.drum, now, h.gain);
-          else playNaturalOrSynth(ctx, h.instrument, h.pitch, now + (h.at || 0), h.dur, h.gain);
+          else playNaturalOrSynth(ctx, h.instrument, h.pitch, now + (h.at || 0), h.dur, h.gain, h.bend);
         });
       });
     }
@@ -1708,8 +1732,15 @@
       const vid = document.getElementById("videoPlayer");
       if (state.playing) {
         lastFrameTime = performance.now();
-        if (vid.style.display !== "none") { vid.currentTime = state.currentTime; vid.play().catch(()=>{}); }
-        tick();
+        const begin = () => {
+          if (!state.playing) return;
+          lastFrameTime = performance.now();
+          if (vid.style.display !== "none") { vid.currentTime = state.currentTime; vid.play().catch(()=>{}); }
+          cancelAnimationFrame(rafId);
+          tick();
+        };
+        // Wait briefly for the instrument samples so the first notes don't use the synth
+        Promise.race([loadTrackInstruments(), new Promise(r => setTimeout(r, 4000))]).then(begin, begin);
       } else {
         cancelAnimationFrame(rafId);
         stopClips();
@@ -1872,13 +1903,22 @@
       const heard = document.getElementById("autoKeyToggle").checked
         ? detectKey(segments.map((g, k) => ({ value: values[k] - tuning, dur: g.pitches.length * hopSec })), state.key)
         : null;
+      const loudest = Math.max(...segments.map(g => g.peak));
       const notes = segments.map((g, k) => {
         const value = values[k] - tuning;
+        // How the voice moved around its own note, every 20ms (wild readings are ignored)
+        const bend = [];
+        for (let f = g.first; f < g.first + g.pitches.length; f += 2) {
+          const d = raw[f] === null || raw[f] === undefined ? 0 : raw[f] - values[k];
+          bend.push(Math.abs(d) > 2 ? 0 : Number(Math.max(-1.2, Math.min(1.2, d)).toFixed(2)));
+        }
         const note = snap ? snapMidiToKey(value, heard || state.key) : Math.round(value);
         return {
           pitch: Math.max(40, Math.min(88, note)),
           start: Number(((g.first - offset) * hopSec).toFixed(2)),
-          dur: Number(Math.max(0.12, g.pitches.length * hopSec).toFixed(2))
+          dur: Number(Math.max(0.12, g.pitches.length * hopSec).toFixed(2)),
+          vel: Number(Math.max(0.45, g.peak / loudest).toFixed(2)),
+          bend
         };
       });
       Object.defineProperty(notes, "key", { value: heard });
@@ -2200,13 +2240,13 @@
           showToast(`Loading natural ${inst} samples…`);
           preloadSoundfont(inst).then(() => {
             const w = ctx.currentTime + 0.04;
-            state.lastHumNotes.forEach(n => playNaturalOrSynth(ctx, inst, n.pitch, w + n.start, n.dur, 0.22));
+            state.lastHumNotes.forEach(n => playNaturalOrSynth(ctx, inst, n.pitch, w + n.start, n.dur, 0.22 * (n.vel || 1), n.bend));
             showToast(`Playing your hum on ${inst}`);
           });
           return;
         }
         state.lastHumNotes.forEach(n => {
-          playNaturalOrSynth(ctx, inst, n.pitch, startWhen + n.start, n.dur, 0.22);
+          playNaturalOrSynth(ctx, inst, n.pitch, startWhen + n.start, n.dur, 0.22 * (n.vel || 1), n.bend);
         });
         showToast(`Playing your hum on ${inst}`);
       } else {
@@ -2701,6 +2741,7 @@
     }
 
     async function renderMasterBuffer() {
+      await loadTrackInstruments();
       const sampleRate = 44100;
       const off = new OfflineAudioContext(2, Math.ceil(sampleRate * state.duration), sampleRate);
       const revOn = document.getElementById("reverbToggle");
@@ -2721,7 +2762,7 @@
           const when = sec + beatOffset(b, beatDur);
           hits.forEach(h => {
             if (h.drum) playDrumHit(off, t.instrument, h.drum, when, h.gain);
-            else playInstrumentNote(off, h.instrument, midiToFreq(h.pitch), when + (h.at || 0), h.dur, h.gain);
+            else playNaturalOrSynth(off, h.instrument, h.pitch, when + (h.at || 0), h.dur, h.gain, h.bend);
           });
         });
       }
@@ -2729,7 +2770,19 @@
         const loaded = await loadRecording(t.audioId);
         if (loaded) (t.clips || []).forEach(c => startClip(off, loaded, c, t.volume, c.start, c.start));
       }
-      return off.startRendering();
+      const out = await off.startRendering();
+      // Turn the whole mix down if it would clip
+      const data = Array.from({ length: out.numberOfChannels }, (_, c) => out.getChannelData(c));
+      let peak = 0;
+      data.forEach(d => { for (let i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i])); });
+      if (peak > 0.98) data.forEach(d => { for (let i = 0; i < d.length; i++) d[i] *= 0.98 / peak; });
+      return out;
+    }
+
+    // Fetch the samples for every instrument on the timeline before playing or exporting
+    function loadTrackInstruments() {
+      const names = state.tracks.filter(t => t.role !== "drums" && t.role !== "audio").map(t => t.instrument || (t.role === "bass" ? "Sub Bass" : "Warm Piano"));
+      return Promise.all([...new Set(names)].map(preloadSoundfont));
     }
 
     async function exportWAV() {
@@ -3479,6 +3532,7 @@
         row.append(info,
           listButton("▶", () => previewRecording(r), false, `Play ${r.name}`),
           listButton("+ Timeline", () => addRecordingToTimeline(r.id)),
+          listButton("⬇", () => downloadBlob(r.blob, `${r.name.replace(/\s+/g, "_")}.${/mp4|aac/.test(r.blob.type) ? "m4a" : "webm"}`), false, `Download ${r.name}`),
           listButton("🗑", () => deleteRecording(r), false, `Delete ${r.name}`));
         list.appendChild(row);
       });
